@@ -1,1 +1,1 @@
-{"root":["./src/main.tsx","./src/vite-env.d.ts"],"version":"5.9.3"}
+{"root":["./src/api.ts","./src/main.tsx","./src/types.ts","./src/vite-env.d.ts","./src/components/stamp.tsx","./src/views/applications.tsx","./src/views/codetests.tsx","./src/views/documents.tsx","./src/views/formfill.tsx","./src/views/openings.tsx","./src/views/profile.tsx"],"version":"5.9.3"}
