@@ -24,14 +24,17 @@ public class ApplicationDocument {
     @Column(columnDefinition = "TEXT")
     private String content;
     private Instant createdAt = Instant.now();
+    /** Who wrote the first draft, e.g. "bedrock (model id)", "local" or "backend-template". Null for older rows. */
+    private String generatedBy;
 
     protected ApplicationDocument() {}
 
-    public ApplicationDocument(Profile profile, JobOffer job, DocumentType type, String content) {
+    public ApplicationDocument(Profile profile, JobOffer job, DocumentType type, String content, String generatedBy) {
         this.profile = profile;
         this.job = job;
         this.type = type;
         this.content = content;
+        this.generatedBy = generatedBy;
     }
 
     public Long getId() { return id; }
@@ -41,6 +44,7 @@ public class ApplicationDocument {
     public DocumentStatus getStatus() { return status; }
     public String getContent() { return content; }
     public Instant getCreatedAt() { return createdAt; }
+    public String getGeneratedBy() { return generatedBy; }
     public void edit(String content) { this.content = content; this.status = DocumentStatus.DRAFT; }
     public void approve() { this.status = DocumentStatus.APPROVED; }
 }

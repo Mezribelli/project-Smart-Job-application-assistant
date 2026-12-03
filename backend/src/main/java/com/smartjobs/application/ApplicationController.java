@@ -1,5 +1,6 @@
 package com.smartjobs.application;
 
+import com.smartjobs.document.ApplicationDocument;
 import com.smartjobs.job.JobNotFoundException;
 import com.smartjobs.job.JobOffer;
 import com.smartjobs.job.JobOfferRepository;
@@ -10,6 +11,7 @@ import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
 import org.springframework.http.HttpStatus;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
 @RestController
@@ -31,6 +33,13 @@ public class ApplicationController {
         Profile profile = profiles.findById(profileId).orElseThrow(() -> new ProfileNotFoundException(profileId));
         JobOffer job = jobs.findById(jobId).orElseThrow(() -> new JobNotFoundException(jobId));
         return applications.save(new JobApplication(profile, job, notes));
+    }
+
+    /** The documents that were sent with this application's submission. */
+    @GetMapping("/{id}/documents")
+    @Transactional(readOnly = true)
+    public List<ApplicationDocument> sentDocuments(@PathVariable Long id) {
+        return applications.findById(id).orElseThrow(() -> new ApplicationNotFoundException(id)).getSentDocuments();
     }
 
     @GetMapping

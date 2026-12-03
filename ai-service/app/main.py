@@ -10,6 +10,7 @@ POST /api/code/execute-tests     run a suite manually and get OK/KO + coverage
 POST /api/code/pipeline          run the full automated pipeline (SQL persisted)
 GET  /api/code/runs              history of pipeline runs (from the database)
 GET  /api/code/runs/{run_id}     one stored run
+POST /api/documents/draft        CV or cover-letter draft for one job (Bedrock or local)
 """
 
 from subprocess import TimeoutExpired
@@ -19,12 +20,13 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from . import persistence
 from .analyzers import analyze
+from .documents import draft_document
 from .errors import CodeAnalysisError, UnsupportedLanguageError
 from .executor import execute_test_source
 from .generator import generate_suite
 from .llm.factory import provider_status
 from .pipeline import run_pipeline
-from .schemas import PipelineRequest, SourceRequest, TestExecutionRequest
+from .schemas import DraftRequest, PipelineRequest, SourceRequest, TestExecutionRequest
 
 app = FastAPI(
     title="Smart Job AI Service",
@@ -111,3 +113,8 @@ def run_endpoint(run_id: int) -> dict[str, object]:
     if run is None:
         raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
     return run
+
+
+@app.post("/api/documents/draft")
+def draft_endpoint(request: DraftRequest) -> dict[str, object]:
+    return draft_document(request)

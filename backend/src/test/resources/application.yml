@@ -7,3 +7,11 @@ spring:
   jpa:
     hibernate:
       ddl-auto: create-drop
+
+smartjobs:
+  sources:
+    # Tests never call the real job boards; FakeJobSource beans stand in for them.
+    remotive:
+      enabled: false
+    arbeitnow:
+      enabled: false

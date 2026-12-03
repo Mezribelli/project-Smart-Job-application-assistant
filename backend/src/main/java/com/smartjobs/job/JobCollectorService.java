@@ -1,132 +1,131 @@
 package com.smartjobs.job;
 
+import com.smartjobs.job.source.CollectedJob;
+import com.smartjobs.job.source.JobQuery;
+import com.smartjobs.job.source.JobSource;
+import com.smartjobs.matching.MatchingService;
+import com.smartjobs.matching.SkillNormalizer;
 import com.smartjobs.profile.Profile;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
+/** Collects real postings from the enabled job sources and stores the new ones. */
 @Service
 public class JobCollectorService {
 
-    private final JobOfferRepository jobRepository;
+    private static final Logger log = LoggerFactory.getLogger(JobCollectorService.class);
+    private static final int MAX_SKILLS_PER_JOB = 15;
 
-    public JobCollectorService(JobOfferRepository jobRepository) {
+    private final JobOfferRepository jobRepository;
+    private final List<JobSource> sources;
+    private final MatchingService matching;
+    private final int minMatchScore;
+
+    public JobCollectorService(JobOfferRepository jobRepository, List<JobSource> sources, MatchingService matching,
+                               @Value("${smartjobs.collection.min-match-score:40}") int minMatchScore) {
         this.jobRepository = jobRepository;
+        this.sources = List.copyOf(sources);
+        this.matching = matching;
+        this.minMatchScore = minMatchScore;
     }
 
+    /**
+     * @param totalFound     distinct postings returned by the sources that answered
+     * @param newlyAdded     postings stored by this run
+     * @param alreadyStored  postings skipped because their URL is already stored
+     * @param belowThreshold postings skipped because they fit the profile below the minimum match score
+     * @param failedSources  sources that could not be searched, with the reason
+     */
     public record JobCollectionResult(
             int totalFound,
             int newlyAdded,
+            int alreadyStored,
+            int belowThreshold,
+            List<String> failedSources,
             List<JobOffer> jobs
     ) {}
 
+    @Transactional
     public JobCollectionResult collectMatchingJobsForProfile(Profile profile) {
-        String roleQuery = profile.getProfessionalTitle() != null && !profile.getProfessionalTitle().isBlank()
-                ? profile.getProfessionalTitle()
-                : "Software Engineer";
-        String locationQuery = profile.getPreferredLocation() != null && !profile.getPreferredLocation().isBlank()
-                ? profile.getPreferredLocation()
-                : "Remote";
-        List<String> skills = profile.getSkills();
-
-        return collectJobs(roleQuery, locationQuery, skills);
+        return collect(JobQuery.fromProfile(profile), profile);
     }
 
-    public JobCollectionResult collectJobs(String query, String location, List<String> skills) {
-        List<JobOfferTemplate> templates = generateDiscoveredOpportunities(query, location, skills);
-        List<JobOffer> addedJobs = new ArrayList<>();
-        int newlyAdded = 0;
+    @Transactional
+    public JobCollectionResult collectJobs(String query, String location) {
+        return collect(new JobQuery(query, List.of(), location, null), null);
+    }
 
-        for (JobOfferTemplate t : templates) {
-            // Avoid adding identical title and company duplicate
-            boolean exists = jobRepository.findAll().stream()
-                    .anyMatch(j -> j.getTitle().equalsIgnoreCase(t.title())
-                            && j.getCompany().equalsIgnoreCase(t.company()));
-            if (!exists) {
-                JobOffer newJob = new JobOffer(
-                        t.title(),
-                        t.company(),
-                        t.location(),
-                        t.employmentType(),
-                        t.url(),
-                        t.description(),
-                        t.experienceYears(),
-                        t.skills()
-                );
-                addedJobs.add(jobRepository.save(newJob));
-                newlyAdded++;
-            }
+    /** @param profile when given, only postings scoring at least the minimum match score are kept */
+    private JobCollectionResult collect(JobQuery query, Profile profile) {
+        if (sources.isEmpty()) {
+            throw new JobCollectionException("No job sources are enabled.");
         }
 
-        return new JobCollectionResult(templates.size(), newlyAdded, addedJobs);
+        List<CollectedJob> found = new ArrayList<>();
+        List<String> failed = new ArrayList<>();
+        for (JobSource source : sources) {
+            try {
+                found.addAll(source.search(query));
+            } catch (RuntimeException e) {
+                log.warn("Job source {} failed: {}", source.name(), e.getMessage());
+                failed.add(source.name() + ": " + describe(e));
+            }
+        }
+        if (failed.size() == sources.size()) {
+            throw new JobCollectionException("Couldn't search any job source. " + String.join("; ", failed));
+        }
+
+        Map<String, CollectedJob> unique = new LinkedHashMap<>();
+        for (CollectedJob job : found) {
+            if (job.url() != null && !job.url().isBlank()) {
+                unique.putIfAbsent(job.url(), job);
+            }
+        }
+        Set<String> existing = unique.isEmpty() ? Set.of() : jobRepository.findExistingUrls(unique.keySet());
+
+        List<JobOffer> toSave = new ArrayList<>();
+        int belowThreshold = 0;
+        for (CollectedJob job : unique.values()) {
+            if (existing.contains(job.url())) {
+                continue;
+            }
+            JobOffer offer = toOffer(job, query);
+            if (profile != null && matching.match(profile, offer).score() < minMatchScore) {
+                belowThreshold++;
+                continue;
+            }
+            toSave.add(offer);
+        }
+        List<JobOffer> saved = jobRepository.saveAll(toSave);
+        return new JobCollectionResult(unique.size(), saved.size(), existing.size(), belowThreshold, failed, saved);
     }
 
-    private record JobOfferTemplate(
-            String title,
-            String company,
-            String location,
-            String employmentType,
-            String url,
-            String description,
-            int experienceYears,
-            List<String> skills
-    ) {}
+    private JobOffer toOffer(CollectedJob job, JobQuery query) {
+        String text = job.title() + "\n" + String.join(", ", job.tags()) + "\n" + job.description();
+        List<String> skills = SkillNormalizer.detect(text, query.skills());
+        JobOffer offer = new JobOffer(
+                job.title(),
+                job.company(),
+                job.location(),
+                job.employmentType(),
+                job.url(),
+                job.description(),
+                null,
+                skills.size() > MAX_SKILLS_PER_JOB ? skills.subList(0, MAX_SKILLS_PER_JOB) : skills);
+        offer.markDiscovered(job.source());
+        return offer;
+    }
 
-    private List<JobOfferTemplate> generateDiscoveredOpportunities(String query, String location, List<String> userSkills) {
-        List<JobOfferTemplate> pool = new ArrayList<>();
-        String cleanQuery = query == null || query.isBlank() ? "Software Engineer" : query.trim();
-        String cleanLoc = location == null || location.isBlank() ? "Remote" : location.trim();
-
-        List<String> skillList = (userSkills == null || userSkills.isEmpty())
-                ? List.of("Java", "Spring Boot", "React", "PostgreSQL", "Docker", "Git")
-                : userSkills;
-
-        pool.add(new JobOfferTemplate(
-                cleanQuery,
-                "Proxym Group",
-                cleanLoc,
-                "Full-time",
-                "https://proxym-group.com/careers/" + cleanQuery.toLowerCase(Locale.ROOT).replace(" ", "-"),
-                "Join Proxym Group to design and build state-of-the-art enterprise web and mobile architectures. "
-                        + "You will work on modern tech stacks, automate business workflows, and collaborate with cross-functional agile teams.",
-                2,
-                List.of(skillList.get(0), skillList.size() > 1 ? skillList.get(1) : "Spring Boot", "PostgreSQL", "REST APIs", "Git")
-        ));
-
-        pool.add(new JobOfferTemplate(
-                "Lead " + cleanQuery,
-                "CloudSphere Technologies",
-                cleanLoc,
-                "Full-time",
-                "https://careers.cloudsphere.io/jobs/lead-engineer",
-                "CloudSphere is looking for an experienced engineer to scale distributed backend services, enhance test coverage, and deploy resilient cloud native microservices.",
-                4,
-                List.of(skillList.get(0), "Docker", "Kubernetes", "AWS", "CI/CD")
-        ));
-
-        pool.add(new JobOfferTemplate(
-                "Full-Stack " + cleanQuery,
-                "Innovate Labs",
-                cleanLoc.contains("Remote") ? cleanLoc : cleanLoc + " / Hybrid",
-                "Full-time",
-                "https://innovatelabs.dev/apply",
-                "Develop intuitive user interfaces with modern React and robust APIs with Spring Boot. Participate in code reviews, automated testing, and CI/CD pipeline deployments.",
-                3,
-                List.of("React", "TypeScript", skillList.get(0), "PostgreSQL", "Selenium")
-        ));
-
-        pool.add(new JobOfferTemplate(
-                "Junior " + cleanQuery,
-                "NextGen Solutions",
-                cleanLoc,
-                "Full-time",
-                "https://nextgen.solutions/talent",
-                "Great growth opportunity for enthusiastic engineers! Work alongside senior mentors, implement unit and integration tests, and build automated application assistants.",
-                1,
-                List.of(skillList.get(0), "Git", "SQL", "Unit Testing")
-        ));
-
-        return pool;
+    private static String describe(RuntimeException e) {
+        String message = e.getMessage();
+        return message == null || message.isBlank() ? e.getClass().getSimpleName() : message;
     }
 }

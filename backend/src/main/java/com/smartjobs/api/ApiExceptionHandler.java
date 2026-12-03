@@ -1,5 +1,6 @@
 package com.smartjobs.api;
 
+import com.smartjobs.job.JobCollectionException;
 import com.smartjobs.job.JobNotFoundException;
 import com.smartjobs.profile.ProfileNotFoundException;
 import com.smartjobs.document.DocumentNotFoundException;
@@ -21,6 +22,12 @@ public class ApiExceptionHandler {
             DocumentNotFoundException.class, ApplicationNotFoundException.class})
     @ResponseStatus(HttpStatus.NOT_FOUND)
     public Map<String, String> notFound(RuntimeException exception) {
+        return Map.of("error", exception.getMessage());
+    }
+
+    @ExceptionHandler(JobCollectionException.class)
+    @ResponseStatus(HttpStatus.BAD_GATEWAY)
+    public Map<String, String> jobSourcesUnavailable(JobCollectionException exception) {
         return Map.of("error", exception.getMessage());
     }
 

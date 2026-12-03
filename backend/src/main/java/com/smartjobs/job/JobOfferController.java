@@ -34,7 +34,7 @@ public class JobOfferController {
             @RequestParam(required = false, defaultValue = "Software Engineer") String query,
             @RequestParam(required = false, defaultValue = "Remote") String location
     ) {
-        return collectorService.collectJobs(query, location, List.of());
+        return collectorService.collectJobs(query, location);
     }
 
     @PostMapping

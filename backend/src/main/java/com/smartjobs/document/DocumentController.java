@@ -18,11 +18,14 @@ public class DocumentController {
     private final DocumentRepository documents;
     private final ProfileRepository profiles;
     private final JobOfferRepository jobs;
+    private final DocumentGenerationService generation;
 
-    public DocumentController(DocumentRepository documents, ProfileRepository profiles, JobOfferRepository jobs) {
+    public DocumentController(DocumentRepository documents, ProfileRepository profiles, JobOfferRepository jobs,
+                              DocumentGenerationService generation) {
         this.documents = documents;
         this.profiles = profiles;
         this.jobs = jobs;
+        this.generation = generation;
     }
 
     @PostMapping("/generate")
@@ -31,7 +34,7 @@ public class DocumentController {
                                         @RequestParam DocumentType type) {
         Profile profile = profiles.findById(profileId).orElseThrow(() -> new ProfileNotFoundException(profileId));
         JobOffer job = jobs.findById(jobId).orElseThrow(() -> new JobNotFoundException(jobId));
-        return documents.save(new ApplicationDocument(profile, job, type, createDraft(profile, job, type)));
+        return documents.save(generation.generate(profile, job, type));
     }
 
     @GetMapping
@@ -55,22 +58,5 @@ public class DocumentController {
 
     private ApplicationDocument get(Long id) {
         return documents.findById(id).orElseThrow(() -> new DocumentNotFoundException(id));
-    }
-
-    private String createDraft(Profile profile, JobOffer job, DocumentType type) {
-        String titleLine = (profile.getProfessionalTitle() != null && !profile.getProfessionalTitle().isBlank())
-                ? profile.getProfessionalTitle() + "\n"
-                : "";
-        String skillsText = profile.getSkills().isEmpty() ? "Not specified" : String.join(", ", profile.getSkills());
-
-        if (type == DocumentType.CV) {
-            return "CV\n\n" + profile.getFullName() + "\n" + titleLine
-                    + "\nSkills: " + skillsText
-                    + "\n\nTarget role: " + job.getTitle() + " at " + job.getCompany();
-        }
-        return "Cover letter\n\nDear " + job.getCompany() + " recruitment team,\n\n"
-                + "I am " + profile.getFullName() + ", applying for the " + job.getTitle()
-                + " position. My relevant skills include " + skillsText + ".\n\n"
-                + "Sincerely,\n" + profile.getFullName();
     }
 }
