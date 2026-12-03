@@ -39,6 +39,7 @@ export type Application = {
   job: Job;
   createdAt: string;
   updatedAt: string;
+  appliedAt?: string | null;
 };
 
 export type Dashboard = {
@@ -73,6 +74,8 @@ export type SeleniumResult = {
   fieldsFilled: string[];
   executionLogs: string[];
   submitted: boolean;
+  applicationId: number | null;
+  documentsSent: number[];
 };
 
 export type CodeAnalysis = {

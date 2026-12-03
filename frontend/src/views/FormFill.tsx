@@ -1,12 +1,23 @@
 import { useState } from "react";
 import { API, apiRequest } from "../api";
 import { Stamp } from "../components/Stamp";
-import type { AutomationPreview, Notify, Profile, SeleniumResult } from "../types";
+import type { Application, AutomationPreview, Notify, Profile, SeleniumResult } from "../types";
 
 type Props = {
   profile: Profile;
+  applications: Application[];
   requireProfile: (action: string) => boolean;
   notify: Notify;
+  onApplied: () => void;
+};
+
+const RESULT: Record<string, { title: string; stamp: string; toast: string }> = {
+  SUBMITTED: { title: "Application submitted", stamp: "Submitted", toast: "Application submitted." },
+  PREVIEW_FILLED: { title: "Form filled in, not submitted", stamp: "Prefilled", toast: "Form filled in. Nothing was submitted." },
+  BROWSER_UNAVAILABLE: { title: "No browser available", stamp: "Not sent", toast: "No browser could be started. Nothing was submitted." },
+  SUBMIT_NOT_FOUND: { title: "No submit button found", stamp: "Not sent", toast: "The form has no submit button. Nothing was submitted." },
+  SUBMIT_UNCONFIRMED: { title: "Submission not confirmed", stamp: "Unconfirmed", toast: "The page didn't change after submitting. Check the site." },
+  FAILED: { title: "The browser stopped", stamp: "Not sent", toast: "The browser stopped. Nothing was submitted." },
 };
 
 const fieldLabel = (name: string) => {
@@ -14,8 +25,9 @@ const fieldLabel = (name: string) => {
   return s.charAt(0).toUpperCase() + s.slice(1);
 };
 
-export function FormFill({ profile, requireProfile, notify }: Props) {
-  const [url, setUrl] = useState("https://careers.example.com/apply/senior-dev");
+export function FormFill({ profile, applications, requireProfile, notify, onApplied }: Props) {
+  const [url, setUrl] = useState("");
+  const [applicationId, setApplicationId] = useState<number | "">("");
   const [preview, setPreview] = useState<AutomationPreview | null>(null);
   const [confirmed, setConfirmed] = useState(false);
   const [run, setRun] = useState<SeleniumResult | null>(null);
@@ -42,16 +54,23 @@ export function FormFill({ profile, requireProfile, notify }: Props) {
 
   const browser = async (submit: boolean) => {
     if (!requireProfile("fill application forms")) return;
+    if (applicationId === "") {
+      notify.fail(null, "Choose the application this form is for.");
+      return;
+    }
     if (submit && !window.confirm(`Fill in and submit the form at ${url}? Your details will be sent to that site.`)) return;
     setBusy(submit ? "submit" : "fill");
     try {
       const res = await apiRequest<SeleniumResult>(
         API,
-        `/api/automation/selenium-apply?profileId=${profile.id}&url=${encodeURIComponent(url)}&confirm=${submit}`,
+        `/api/automation/selenium-apply?applicationId=${applicationId}&url=${encodeURIComponent(url)}&confirm=${submit}`,
         { method: "POST" },
       );
       setRun(res);
-      notify.ok(res.submitted ? "Application submitted." : "Form filled in. Nothing was submitted.");
+      const message = RESULT[res.status]?.toast ?? "Nothing was submitted.";
+      if (res.submitted || res.status === "PREVIEW_FILLED") notify.ok(message);
+      else notify.fail(null, message);
+      if (res.submitted) onApplied();
     } catch (err) {
       notify.fail(err, "The browser couldn't fill the form.");
     } finally {
@@ -59,18 +78,6 @@ export function FormFill({ profile, requireProfile, notify }: Props) {
     }
   };
 
-  const submitChecked = async () => {
-    if (!preview || !confirmed) return;
-    try {
-      await apiRequest<AutomationPreview>(API, "/api/automation/submit", {
-        method: "POST",
-        body: JSON.stringify({ ...preview, submissionConfirmed: true }),
-      });
-      notify.ok("Application submitted.");
-    } catch (err) {
-      notify.fail(err, "Couldn't submit the application.");
-    }
-  };
 
   return (
     <section aria-labelledby="fill-title">
@@ -78,13 +85,28 @@ export function FormFill({ profile, requireProfile, notify }: Props) {
         <div>
           <h1 id="fill-title">Form filling</h1>
           <p className="lede">
-            Give the address of an application form. The assistant opens it in a browser, fills in your name, email, phone and cover letter
-            from your profile, and only submits when you say so.
+            Choose an application and give the address of its form. The assistant opens it in a browser, fills in your name, email and
+            phone, adds the cover letter and CV you approved for that job, and only submits when you say so.
           </p>
         </div>
       </div>
 
       <div className="url-bar">
+        <label className="field">
+          <span>Application</span>
+          <select
+            id="input-automation-application"
+            value={applicationId}
+            onChange={(e) => setApplicationId(e.target.value ? Number(e.target.value) : "")}
+          >
+            <option value="">{applications.length ? "Choose an application" : "Track an application first"}</option>
+            {applications.map((app) => (
+              <option key={app.id} value={app.id}>
+                {app.job.title}, {app.job.company}
+              </option>
+            ))}
+          </select>
+        </label>
         <label className="field">
           <span>Application form address</span>
           <input id="input-automation-url" type="url" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://" />
@@ -119,8 +141,8 @@ export function FormFill({ profile, requireProfile, notify }: Props) {
             <input id="confirm-submit-checkbox" type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />
             <span>I've checked every field, including the ones marked “Needs you”, and want to submit.</span>
           </label>
-          <button type="button" className="btn btn-ink" disabled={!confirmed} onClick={() => void submitChecked()}>
-            Submit application
+          <button type="button" className="btn btn-ink" disabled={!confirmed || busy !== null} onClick={() => void browser(true)}>
+            {busy === "submit" ? "Submitting…" : "Submit application"}
           </button>
         </div>
       )}
@@ -129,10 +151,10 @@ export function FormFill({ profile, requireProfile, notify }: Props) {
         <div className="carbon">
           <div className="paper-head">
             <div>
-              <h2>{run.submitted ? "Application submitted" : "Form filled in, not submitted"}</h2>
+              <h2>{RESULT[run.status]?.title ?? "Not submitted"}</h2>
               <p className="meta">{run.url}</p>
             </div>
-            <Stamp label={run.submitted ? "Submitted" : "Prefilled"} fresh />
+            <Stamp label={RESULT[run.status]?.stamp ?? "Not sent"} fresh />
           </div>
           {run.fieldsFilled.length > 0 && (
             <p className="skill-sum">

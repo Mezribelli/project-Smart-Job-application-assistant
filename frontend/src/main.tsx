@@ -226,7 +226,15 @@ function App() {
             notify={notify}
           />
         )}
-        {tab === "automation" && <FormFill profile={profile} requireProfile={requireProfile} notify={notify} />}
+        {tab === "automation" && (
+          <FormFill
+            profile={profile}
+            applications={applications}
+            requireProfile={requireProfile}
+            notify={notify}
+            onApplied={() => void loadApplications()}
+          />
+        )}
         {tab === "code" && <CodeTests notify={notify} />}
         {tab === "profile" && <ProfileView profile={profile} onSaved={onProfileSaved} notify={notify} />}
       </main>

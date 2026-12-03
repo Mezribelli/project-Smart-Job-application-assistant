@@ -33,6 +33,7 @@ public class JobOffer {
     private String location;
     private String employmentType;
     private String url;
+    private String source;
     @Column(columnDefinition = "TEXT")
     private String description;
     private Integer minimumExperienceYears;
@@ -66,6 +67,7 @@ public class JobOffer {
     public String getLocation() { return location; }
     public String getEmploymentType() { return employmentType; }
     public String getUrl() { return url; }
+    public String getSource() { return source; }
     public String getDescription() { return description; }
     public Integer getMinimumExperienceYears() { return minimumExperienceYears; }
     public Instant getCreatedAt() { return createdAt; }
@@ -86,5 +88,11 @@ public class JobOffer {
 
     public void changeStatus(JobStatus status) {
         this.status = status;
+    }
+
+    /** Marks an offer as found by an external job source rather than entered by the user. */
+    public void markDiscovered(String source) {
+        this.source = source;
+        this.status = JobStatus.DISCOVERED;
     }
 }

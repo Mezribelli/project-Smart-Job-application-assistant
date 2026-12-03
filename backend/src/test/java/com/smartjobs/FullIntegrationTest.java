@@ -8,11 +8,15 @@ import com.smartjobs.document.DocumentRequest;
 import com.smartjobs.job.JobOfferRequest;
 import com.smartjobs.job.JobStatus;
 import com.smartjobs.profile.ProfileRequest;
+import com.smartjobs.support.FakeDraftClient;
+import com.smartjobs.support.TestDoubles;
 import java.util.List;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.transaction.annotation.Transactional;
@@ -24,6 +28,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @SpringBootTest
 @AutoConfigureMockMvc
 @Transactional
+@Import(TestDoubles.class)
 class FullIntegrationTest {
 
     @Autowired
@@ -31,6 +36,14 @@ class FullIntegrationTest {
 
     @Autowired
     private ObjectMapper objectMapper;
+
+    @Autowired
+    private FakeDraftClient aiService;
+
+    @BeforeEach
+    void resetFakes() {
+        aiService.reset();
+    }
 
     @Test
     void profileLifecycleAndValidation() throws Exception {
@@ -182,6 +195,7 @@ class FullIntegrationTest {
                 .andExpect(jsonPath("$.status", is("DRAFT")))
                 .andExpect(jsonPath("$.content", containsString("Bob")))
                 .andExpect(jsonPath("$.content", containsString("Frontend Dev")))
+                .andExpect(jsonPath("$.generatedBy", is("backend-template")))
                 .andReturn().getResponse().getContentAsString();
         long docId = objectMapper.readTree(docRes).get("id").asLong();
 
@@ -289,36 +303,5 @@ class FullIntegrationTest {
                         .content(objectMapper.writeValueAsString(confirmed)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.submissionConfirmed", is(true)));
-    }
-
-    @Test
-    void jobCollectionAndSeleniumAutomation() throws Exception {
-        ProfileRequest profileReq = new ProfileRequest(
-                "Edward", "edward@example.com", "+1-555-0199", "Backend Engineer",
-                "BSc Software Engineering", "Remote", "Full-time", 3, List.of("Java", "Spring Boot", "PostgreSQL")
-        );
-        String profRes = mockMvc.perform(post("/api/profiles")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(profileReq)))
-                .andReturn().getResponse().getContentAsString();
-        long profileId = objectMapper.readTree(profRes).get("id").asLong();
-
-        // Automated Job Collection
-        mockMvc.perform(post("/api/jobs/collect-matching")
-                        .param("profileId", String.valueOf(profileId)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.totalFound", greaterThanOrEqualTo(1)))
-                .andExpect(jsonPath("$.newlyAdded", greaterThanOrEqualTo(1)));
-
-        // Selenium automated form filling and submission
-        mockMvc.perform(post("/api/automation/selenium-apply")
-                        .param("profileId", String.valueOf(profileId))
-                        .param("url", "https://careers.example.com/apply/proxym")
-                        .param("coverLetter", "Tailored cover letter for Proxym Group")
-                        .param("confirm", "true"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.status", is("SUCCESS")))
-                .andExpect(jsonPath("$.submitted", is(true)))
-                .andExpect(jsonPath("$.fieldsFilled", hasSize(greaterThanOrEqualTo(3))));
     }
 }

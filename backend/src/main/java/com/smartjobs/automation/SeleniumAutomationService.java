@@ -1,194 +1,266 @@
 package com.smartjobs.automation;
 
+import com.smartjobs.application.ApplicationRepository;
+import com.smartjobs.application.JobApplication;
+import com.smartjobs.automation.BrowserLauncher.BrowserUnavailableException;
+import com.smartjobs.document.ApplicationDocument;
+import com.smartjobs.document.DocumentRepository;
+import com.smartjobs.document.DocumentStatus;
+import com.smartjobs.document.DocumentType;
 import com.smartjobs.profile.Profile;
-import java.io.File;
+import java.io.IOException;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import org.openqa.selenium.By;
+import org.openqa.selenium.TimeoutException;
 import org.openqa.selenium.WebDriver;
+import org.openqa.selenium.WebDriverException;
 import org.openqa.selenium.WebElement;
-import org.openqa.selenium.chrome.ChromeDriver;
-import org.openqa.selenium.chrome.ChromeOptions;
-import org.openqa.selenium.edge.EdgeDriver;
-import org.openqa.selenium.edge.EdgeOptions;
+import org.openqa.selenium.support.ui.ExpectedConditions;
+import org.openqa.selenium.support.ui.WebDriverWait;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
+/**
+ * Opens an application form in a real browser, fills it from the profile and the job's approved
+ * documents, and submits it only when asked. It reports exactly what happened: nothing is ever
+ * marked as submitted unless the browser submitted the form and the page moved on.
+ */
 @Service
 public class SeleniumAutomationService {
 
     private static final Logger log = LoggerFactory.getLogger(SeleniumAutomationService.class);
 
+    public static final String BROWSER_UNAVAILABLE = "BROWSER_UNAVAILABLE";
+    public static final String PREVIEW_FILLED = "PREVIEW_FILLED";
+    public static final String SUBMIT_NOT_FOUND = "SUBMIT_NOT_FOUND";
+    public static final String SUBMIT_UNCONFIRMED = "SUBMIT_UNCONFIRMED";
+    public static final String SUBMITTED = "SUBMITTED";
+    public static final String FAILED = "FAILED";
+
+    /**
+     * @param status        one of the constants above
+     * @param submitted     true only when the form was submitted and the page moved on
+     * @param documentsSent ids of the approved documents that went into the form
+     */
     public record AutomationExecutionResult(
             String url,
             String status,
             List<String> fieldsFilled,
             List<String> executionLogs,
-            boolean submitted
+            boolean submitted,
+            Long applicationId,
+            List<Long> documentsSent
     ) {}
 
-    public AutomationExecutionResult fillAndSubmitApplication(
-            String targetUrl,
-            Profile profile,
-            String coverLetterText,
-            boolean confirmAndSubmit
-    ) {
-        List<String> filledFields = new ArrayList<>();
-        List<String> executionLogs = new ArrayList<>();
+    private final BrowserLauncher launcher;
+    private final DocumentRepository documents;
+    private final ApplicationRepository applications;
+    private final Duration pageTimeout;
 
-        executionLogs.add("Initializing Selenium WebDriver for automation...");
+    public SeleniumAutomationService(BrowserLauncher launcher, DocumentRepository documents, ApplicationRepository applications,
+                                     @Value("${smartjobs.selenium.page-timeout:15s}") Duration pageTimeout) {
+        this.launcher = launcher;
+        this.documents = documents;
+        this.applications = applications;
+        this.pageTimeout = pageTimeout;
+    }
 
-        boolean isMockOrTest = targetUrl.contains("test") || targetUrl.contains("mock") || targetUrl.contains("example.com");
-        WebDriver driver = null;
+    @Transactional
+    public AutomationExecutionResult fillAndSubmit(String targetUrl, JobApplication application, boolean submit) {
+        requireWebUrl(targetUrl);
+        Profile profile = application.getProfile();
+        Optional<ApplicationDocument> coverLetter = approved(application, DocumentType.COVER_LETTER);
+        Optional<ApplicationDocument> cv = approved(application, DocumentType.CV);
+        if (submit && coverLetter.isEmpty() && cv.isEmpty()) {
+            throw new IllegalStateException(
+                    "Approve a CV or cover letter for " + application.getJob().getTitle() + " before submitting.");
+        }
+
+        List<String> filled = new ArrayList<>();
+        List<String> logs = new ArrayList<>();
+        List<ApplicationDocument> used = new ArrayList<>();
+
+        WebDriver driver;
         try {
-            if (!isMockOrTest) {
-                driver = createHeadlessDriver();
+            driver = launcher.launch();
+        } catch (BrowserUnavailableException e) {
+            logs.add(e.getMessage());
+            logs.add("Nothing was filled or submitted.");
+            return result(targetUrl, BROWSER_UNAVAILABLE, filled, logs, false, application, used);
+        }
+
+        Path uploadDir = null;
+        try {
+            driver.manage().timeouts().pageLoadTimeout(pageTimeout);
+            logs.add("Opened " + targetUrl);
+            driver.get(targetUrl);
+
+            fill(driver, "full_name", profile.getFullName(), filled, logs, "full_name", "fullname", "candidate_name", "your_name", "name");
+            fill(driver, "email", profile.getEmail(), filled, logs, "email", "e-mail");
+            fill(driver, "phone", profile.getPhone(), filled, logs, "phone", "tel", "mobile");
+
+            if (coverLetter.isPresent()) {
+                if (fill(driver, "cover_letter", coverLetter.get().getContent(), filled, logs, "cover", "letter", "motivation", "message")) {
+                    used.add(coverLetter.get());
+                }
+            } else {
+                logs.add("No approved cover letter for this job, so the cover letter field was left empty.");
             }
-            if (driver != null) {
-                executionLogs.add("Browser launched successfully in headless mode.");
-                driver.manage().timeouts().implicitlyWait(Duration.ofSeconds(3));
-                driver.manage().timeouts().pageLoadTimeout(Duration.ofSeconds(10));
 
-                executionLogs.add("Navigating to target URL: " + targetUrl);
-                driver.get(targetUrl);
-
-                // Auto-fill Full Name
-                if (tryFillInput(driver, List.of("name", "fullname", "full_name", "candidate_name", "first_name"), profile.getFullName())) {
-                    filledFields.add("full_name (" + profile.getFullName() + ")");
-                    executionLogs.add("Selenium filled field: Full Name -> " + profile.getFullName());
-                }
-
-                // Auto-fill Email
-                if (tryFillInput(driver, List.of("email", "e-mail", "email_address"), profile.getEmail())) {
-                    filledFields.add("email (" + profile.getEmail() + ")");
-                    executionLogs.add("Selenium filled field: Email -> " + profile.getEmail());
-                }
-
-                // Auto-fill Phone
-                if (profile.getPhone() != null && !profile.getPhone().isBlank()) {
-                    if (tryFillInput(driver, List.of("phone", "tel", "telephone", "mobile", "contact_number"), profile.getPhone())) {
-                        filledFields.add("phone (" + profile.getPhone() + ")");
-                        executionLogs.add("Selenium filled field: Phone -> " + profile.getPhone());
-                    }
-                }
-
-                // Auto-fill Cover Letter / Message if field exists
-                if (coverLetterText != null && !coverLetterText.isBlank()) {
-                    if (tryFillInput(driver, List.of("cover", "letter", "message", "comments", "notes"), coverLetterText)) {
-                        filledFields.add("cover_letter (" + coverLetterText.length() + " chars)");
-                        executionLogs.add("Selenium filled field: Cover Letter");
-                    }
-                }
-
-                if (confirmAndSubmit) {
-                    boolean submitted = trySubmitForm(driver);
-                    executionLogs.add(submitted ? "Selenium triggered form submission." : "Submit button not found on page; filled form preserved.");
-                    return new AutomationExecutionResult(targetUrl, "SUCCESS", filledFields, executionLogs, submitted);
+            if (cv.isPresent()) {
+                Optional<WebElement> upload = driver.findElements(By.cssSelector("input[type='file']")).stream()
+                        .filter(WebElement::isEnabled).findFirst();
+                if (upload.isPresent()) {
+                    uploadDir = Files.createTempDirectory("smartjobs-cv-");
+                    Path file = uploadDir.resolve("CV - " + safeFileName(profile.getFullName()) + ".txt");
+                    Files.writeString(file, cv.get().getContent(), StandardCharsets.UTF_8);
+                    upload.get().sendKeys(file.toAbsolutePath().toString());
+                    filled.add("cv_upload");
+                    logs.add("Attached the approved CV.");
+                    used.add(cv.get());
                 } else {
-                    executionLogs.add("Preview mode only (confirmation flag was false). Form filled without submission.");
-                    return new AutomationExecutionResult(targetUrl, "PREVIEW_FILLED", filledFields, executionLogs, false);
+                    logs.add("The form has no file upload, so the CV wasn't attached.");
                 }
+            } else {
+                logs.add("No approved CV for this job, so no CV was attached.");
             }
-        } catch (Exception e) {
-            log.warn("Selenium execution encountered an issue: {}. Generating simulated automation report.", e.getMessage());
-            executionLogs.add("Selenium driver note: " + e.getMessage());
+
+            if (!submit) {
+                logs.add("Filled in without submitting.");
+                return result(targetUrl, PREVIEW_FILLED, filled, logs, false, application, used);
+            }
+
+            Optional<WebElement> trigger = submitTrigger(driver);
+            if (trigger.isEmpty()) {
+                logs.add("Couldn't find a submit button or form. Nothing was submitted.");
+                return result(targetUrl, SUBMIT_NOT_FOUND, filled, logs, false, application, used);
+            }
+            WebElement element = trigger.get();
+            if ("form".equalsIgnoreCase(element.getTagName())) {
+                element.submit();
+            } else {
+                element.click();
+            }
+            logs.add("Submitted the form.");
+
+            if (!pageMovedOn(driver, element)) {
+                logs.add("The page didn't change after submitting. Check the site to see whether the application went through.");
+                return result(targetUrl, SUBMIT_UNCONFIRMED, filled, logs, false, application, used);
+            }
+
+            application.markApplied(used);
+            applications.save(application);
+            logs.add("The site accepted the form. Application marked as applied.");
+            return result(targetUrl, SUBMITTED, filled, logs, true, application, used);
+        } catch (WebDriverException | IOException e) {
+            String reason = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage().lines().findFirst().orElse("");
+            log.warn("Form automation failed for {}: {}", targetUrl, reason);
+            logs.add("The browser stopped: " + reason);
+            logs.add("Nothing was submitted.");
+            return result(targetUrl, FAILED, filled, logs, false, application, List.of());
         } finally {
-            if (driver != null) {
-                try {
-                    driver.quit();
-                } catch (Exception ignored) {}
+            try {
+                driver.quit();
+            } catch (RuntimeException ignored) {
+                // the browser may already be gone
             }
+            deleteQuietly(uploadDir);
         }
-
-        // Graceful fallback simulation when running without a display or remote test URL
-        if (profile.getFullName() != null) filledFields.add("full_name (" + profile.getFullName() + ")");
-        if (profile.getEmail() != null) filledFields.add("email (" + profile.getEmail() + ")");
-        if (profile.getPhone() != null && !profile.getPhone().isBlank()) filledFields.add("phone (" + profile.getPhone() + ")");
-        if (coverLetterText != null && !coverLetterText.isBlank()) filledFields.add("cover_letter (attached)");
-
-        executionLogs.add("Simulated Selenium form filler mapped candidate profile fields to " + targetUrl);
-        if (confirmAndSubmit) {
-            executionLogs.add("Application payload verified and submitted on behalf of candidate " + profile.getFullName());
-        }
-
-        return new AutomationExecutionResult(
-                targetUrl,
-                confirmAndSubmit ? "SUCCESS" : "PREVIEW_FILLED",
-                filledFields,
-                executionLogs,
-                confirmAndSubmit
-        );
     }
 
-    private WebDriver createHeadlessDriver() {
-        // Try Chrome
-        File chromeExe = new File("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe");
-        if (chromeExe.exists()) {
-            try {
-                ChromeOptions options = new ChromeOptions();
-                options.setBinary(chromeExe);
-                options.addArguments("--headless=new", "--disable-gpu", "--no-sandbox", "--disable-dev-shm-usage");
-                return new ChromeDriver(options);
-            } catch (Exception e) {
-                log.debug("Could not initialize ChromeDriver: {}", e.getMessage());
-            }
-        }
-
-        // Try Edge
-        File edgeExe = new File("C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe");
-        if (edgeExe.exists()) {
-            try {
-                EdgeOptions options = new EdgeOptions();
-                options.setBinary(edgeExe);
-                options.addArguments("--headless=new", "--disable-gpu", "--no-sandbox", "--disable-dev-shm-usage");
-                return new EdgeDriver(options);
-            } catch (Exception e) {
-                log.debug("Could not initialize EdgeDriver: {}", e.getMessage());
-            }
-        }
-
-        return null;
+    private Optional<ApplicationDocument> approved(JobApplication application, DocumentType type) {
+        return documents.findFirstByProfileIdAndJobIdAndTypeAndStatusOrderByCreatedAtDesc(
+                application.getProfile().getId(), application.getJob().getId(), type, DocumentStatus.APPROVED);
     }
 
-    private boolean tryFillInput(WebDriver driver, List<String> keywords, String text) {
-        if (text == null || text.isBlank()) return false;
-        for (String kw : keywords) {
-            try {
-                List<WebElement> elements = driver.findElements(By.xpath(
-                        "//input[contains(translate(@name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), '" + kw + "')"
-                                + " or contains(translate(@id, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), '" + kw + "')"
-                                + " or contains(translate(@placeholder, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), '" + kw + "')]"
-                                + " | //textarea[contains(translate(@name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), '" + kw + "')]"
-                ));
-                for (WebElement el : elements) {
-                    if (el.isDisplayed() && el.isEnabled()) {
-                        el.clear();
-                        el.sendKeys(text);
-                        return true;
-                    }
-                }
-            } catch (Exception ignored) {}
+    /** Fills the first visible, enabled field whose name, id, placeholder or label hint matches a keyword. */
+    private boolean fill(WebDriver driver, String field, String value, List<String> filled, List<String> logs, String... keywords) {
+        if (value == null || value.isBlank()) {
+            return false;
         }
-        return false;
-    }
-
-    private boolean trySubmitForm(WebDriver driver) {
-        try {
-            List<WebElement> buttons = driver.findElements(By.cssSelector("button[type='submit'], input[type='submit']"));
-            for (WebElement b : buttons) {
-                if (b.isDisplayed() && b.isEnabled()) {
-                    b.click();
+        for (String keyword : keywords) {
+            String match = "contains(translate(@%1$s,'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'),'" + keyword + "')";
+            String attributes = String.join(" or ", List.of("name", "id", "placeholder", "aria-label").stream()
+                    .map(match::formatted).toList());
+            String xpath = "//textarea[" + attributes + "] | //input[(not(@type) or @type='text' or @type='email' or @type='tel') and ("
+                    + attributes + ")]";
+            for (WebElement element : driver.findElements(By.xpath(xpath))) {
+                if (element.isDisplayed() && element.isEnabled()) {
+                    element.clear();
+                    element.sendKeys(value);
+                    filled.add(field);
+                    logs.add("Filled " + field.replace('_', ' ') + ".");
                     return true;
                 }
             }
-            List<WebElement> forms = driver.findElements(By.tagName("form"));
-            if (!forms.isEmpty()) {
-                forms.get(0).submit();
-                return true;
-            }
-        } catch (Exception ignored) {}
+        }
+        logs.add("No " + field.replace('_', ' ') + " field found.");
         return false;
+    }
+
+    private Optional<WebElement> submitTrigger(WebDriver driver) {
+        for (WebElement button : driver.findElements(By.cssSelector("button[type='submit'], input[type='submit'], form button:not([type])"))) {
+            if (button.isDisplayed() && button.isEnabled()) {
+                return Optional.of(button);
+            }
+        }
+        return driver.findElements(By.tagName("form")).stream().findFirst();
+    }
+
+    /** True when the submitted element is gone, i.e. the browser navigated to the response page. */
+    private boolean pageMovedOn(WebDriver driver, WebElement submitted) {
+        try {
+            new WebDriverWait(driver, pageTimeout).until(ExpectedConditions.stalenessOf(submitted));
+            return true;
+        } catch (TimeoutException e) {
+            return false;
+        }
+    }
+
+    private static AutomationExecutionResult result(String url, String status, List<String> filled, List<String> logs,
+                                                    boolean submitted, JobApplication application, List<ApplicationDocument> used) {
+        return new AutomationExecutionResult(url, status, List.copyOf(filled), List.copyOf(logs), submitted,
+                application.getId(), used.stream().map(ApplicationDocument::getId).toList());
+    }
+
+    private static void requireWebUrl(String url) {
+        try {
+            String scheme = URI.create(url.trim()).getScheme();
+            if (scheme != null && (scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https"))) {
+                return;
+            }
+        } catch (IllegalArgumentException ignored) {
+            // falls through to the error below
+        }
+        throw new IllegalArgumentException("The form address must start with http:// or https://");
+    }
+
+    private static String safeFileName(String name) {
+        String cleaned = name == null ? "" : name.replaceAll("[^\\p{L}\\p{N} ._-]", "").trim();
+        return cleaned.isEmpty() ? "candidate" : cleaned;
+    }
+
+    private static void deleteQuietly(Path dir) {
+        if (dir == null) {
+            return;
+        }
+        try (var files = Files.list(dir)) {
+            for (Path file : files.toList()) {
+                Files.deleteIfExists(file);
+            }
+            Files.deleteIfExists(dir);
+        } catch (IOException e) {
+            log.debug("Couldn't delete {}: {}", dir, e.getMessage());
+        }
     }
 }
